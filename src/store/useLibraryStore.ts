@@ -6,9 +6,9 @@ import {
   SortCriteria,
   SortDirection,
   AlbumItem,
-} from '../components/ui/AppProperties';
+  ColumnWidths,
+} from '../types/library';
 import { Adjustments, INITIAL_ADJUSTMENTS } from '../utils/adjustments';
-import { ColumnWidths } from '../components/panel/MainLibrary';
 
 export interface NavHistoryItem {
   type: 'folder' | 'album';
@@ -156,3 +156,8 @@ export const useLibraryStore = create<LibraryState>((set) => ({
       return { navHistory: newHistory, navIndex: newHistory.length - 1 };
     }),
 }));
+
+export const selectionWith = (path: string) => {
+  const { multiSelectedPaths } = useLibraryStore.getState();
+  return multiSelectedPaths.includes(path) ? multiSelectedPaths : [path];
+};

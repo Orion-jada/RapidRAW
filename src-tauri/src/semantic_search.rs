@@ -23,9 +23,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::AppState;
-use crate::ai_processing::SearchModels;
-use crate::file_management;
-use crate::image_processing::GpuContext;
+use crate::ai::models::SearchModels;
+use crate::render::gpu::context::GpuContext;
 
 const INPUT_SIZE: u32 = 224;
 const EMBED_DIM: usize = 768;
@@ -181,7 +180,11 @@ fn load_thumbnail(
     if let Ok(image) = image::open(thumb_dir.join(format!("{}_small.jpg", key))) {
         return Ok(image);
     }
-    file_management::get_cached_or_generate_thumbnail_image(path, app_handle, gpu_context)
+    crate::library::thumbnails::get_cached_or_generate_thumbnail_image(
+        path,
+        app_handle,
+        gpu_context,
+    )
 }
 
 fn select_matches(mut scored: Vec<(String, f32)>) -> Vec<SemanticMatch> {
@@ -203,11 +206,12 @@ fn select_matches(mut scored: Vec<(String, f32)>) -> Vec<SemanticMatch> {
 }
 
 fn index_keys(app_handle: &AppHandle, paths: &[String]) -> Vec<Option<String>> {
-    let settings = crate::app_settings::load_settings(app_handle.clone()).unwrap_or_default();
+    let settings = crate::app::settings::load_settings(app_handle.clone()).unwrap_or_default();
     paths
         .par_iter()
         .map(|path| {
-            file_management::get_cache_key_hash(path, &settings).filter(|k| k.len() == KEY_LEN)
+            crate::library::thumbnails::get_cache_key_hash(path, &settings)
+                .filter(|k| k.len() == KEY_LEN)
         })
         .collect()
 }
@@ -241,10 +245,13 @@ fn ensure_indexed(
         return Ok(());
     }
 
-    let thumb_dir = file_management::get_thumb_cache_dir(app_handle).map_err(|e| anyhow!(e))?;
-    let gpu_context =
-        crate::gpu_processing::get_or_init_gpu_context(&app_handle.state::<AppState>(), app_handle)
-            .ok();
+    let thumb_dir = crate::library::thumbnails::resolve_thumbnail_cache_dir(app_handle)
+        .map_err(|e| anyhow!(e))?;
+    let gpu_context = crate::render::gpu::context::get_or_init_gpu_context(
+        &app_handle.state::<AppState>(),
+        app_handle,
+    )
+    .ok();
     let total = missing.len();
     progress(0, total);
 
@@ -376,7 +383,7 @@ pub async fn semantic_search(
         return Ok(Vec::new());
     }
 
-    let models = crate::ai_processing::get_or_init_search_models(
+    let models = crate::ai::models::get_or_init_search_models(
         &app_handle,
         &state.ai_state,
         &state.ai_init_lock,

@@ -7,6 +7,7 @@ import clsx from 'clsx';
 import Text from '../ui/Text';
 import { TextColors, TextVariants, TextWeights } from '../../types/typography';
 import { useEditorStore } from '../../store/useEditorStore';
+import { useModalGate } from '../../store/useUIStore';
 import { selectAiModelDownloadStatus, useProcessStore } from '../../store/useProcessStore';
 import {
   colorizeDepth,
@@ -73,6 +74,7 @@ function SegmentedButtons<T extends string>({
 // Shows the photo's depth map, its normal map and its 3D shape, as the AI models see them.
 export default function GeometryViewer({ isOpen, onClose }: GeometryViewerProps) {
   const { t } = useTranslation();
+  useModalGate(isOpen);
   const path = useEditorStore((s) => s.selectedImage?.path ?? null);
   const orientationSteps = useEditorStore((s) => s.adjustments.orientationSteps);
   const flipHorizontal = useEditorStore((s) => s.adjustments.flipHorizontal);

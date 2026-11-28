@@ -1,20 +1,19 @@
 //! Linear DNGs of images RapidRAW has already developed: demosaiced, white balanced, upright,
-//! linear with Rec.709 primaries and white at 1.0, as `raw_processing::develop_raw_image` returns
-//! them (before the raw pre-pass). Opening one goes through the same editing pipeline as the RAW
+//! linear in the working space (Rec.2020 primaries) with white at 1.0, as
+//! `raw_processing::develop_raw_image` returns them (before the raw pre-pass). Opening one goes through the same editing pipeline as the RAW
 //! it came from, so its edits carry over unchanged.
 //!
 //! Pixels are 16-bit floats in deflate-compressed tiles with the floating-point predictor, as in
 //! Adobe's Enhanced DNGs, which keeps fine shadow steps and highlights above 1.0. The colour
-//! matrix is the inverse of rawler's sRGB-to-XYZ matrix, so its calibration step leaves pixels as
-//! they are. The editor applies white balance and baseline exposure relative to the file's as-shot
+//! matrix is XYZ to the working space, so the camera-to-working step leaves pixels as they are.
+//! (DNGs from before the Rec.2020 working space say Rec.709, and are converted when opened.) The editor applies white balance and baseline exposure relative to the file's as-shot
 //! values, so the original's are kept in DNGPrivateData and read back by `as_shot`.
 
-use crate::as_shot::AsShot;
-use crate::baseline_exposure::RawExposure;
-use crate::white_balance::WhiteBalance;
+use crate::decode::as_shot::AsShot;
+use crate::decode::baseline_exposure::RawExposure;
+use crate::decode::white_balance::WhiteBalance;
 use anyhow::{Context, Result};
 use flate2::{Compression, write::ZlibEncoder};
-use glam::DMat3;
 use half::f16;
 use image::{DynamicImage, Rgb32FImage, imageops::FilterType};
 use rawler::decoders::{Decoder, RawMetadata, WellKnownIFD};
@@ -22,7 +21,7 @@ use rawler::dng::{DNG_VERSION_V1_4, writer::DngWriter};
 use rawler::formats::tiff::{
     CompressionMethod, PhotometricInterpretation, Rational, SRational, Value,
 };
-use rawler::imgop::xyz::{Illuminant, SRGB_TO_XYZ_D65};
+use rawler::imgop::xyz::Illuminant;
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, ExifTag, TiffCommonTag};
 use rayon::prelude::*;
@@ -101,7 +100,7 @@ pub fn write(
     preview_frame.finalize()?;
     dng.thumbnail(&preview)?;
 
-    dng.color_matrix(1, Illuminant::D65, xyz_to_srgb_matrix());
+    dng.color_matrix(1, Illuminant::D65, xyz_to_working_matrix());
     dng.as_shot_neutral([Rational::new(1, 1); 3]);
 
     let (make, model) = match metadata {
@@ -153,6 +152,7 @@ pub fn as_shot(decoder: &dyn Decoder) -> Option<AsShot> {
     Some(AsShot {
         white_balance: private.white_balance,
         exposure: private.exposure,
+        source_peak: AsShot::reference().source_peak,
     })
 }
 
@@ -167,16 +167,17 @@ pub fn is_developed_file(path: &str, bytes: &[u8]) -> bool {
             .is_ok_and(|decoder| is_developed(decoder.as_ref()))
 }
 
-/// ColorMatrix1 for linear Rec.709 data: rawler calibrates with
-/// `inverse(normalize(ColorMatrix * SRGB_TO_XYZ_D65))`, which this makes the identity.
-fn xyz_to_srgb_matrix() -> [SRational; 9] {
-    let rows = SRGB_TO_XYZ_D65.map(|row| row.map(f64::from));
-    // `from_cols_array_2d` reads rows as columns; transposing twice leaves the inverse's rows.
-    let inverse = DMat3::from_cols_array_2d(&rows)
+/// ColorMatrix1 (XYZ to camera, row by row) for pixels in the working space: with a neutral
+/// as-shot white, the camera-to-working matrix built from it is the identity.
+fn xyz_to_working_matrix() -> [SRational; 9] {
+    // The transpose's columns are the matrix's rows.
+    let rows = crate::render::color_space::WORKING
+        .to_xyz()
         .inverse()
+        .transpose()
         .to_cols_array_2d();
     let mut out = [SRational::new(0, 1); 9];
-    for (i, v) in inverse.iter().flatten().enumerate() {
+    for (i, v) in rows.iter().flatten().enumerate() {
         out[i] = SRational::new(
             (v * MATRIX_DENOMINATOR as f64).round() as i32,
             MATRIX_DENOMINATOR,

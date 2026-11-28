@@ -11,10 +11,16 @@ import {
   INITIAL_ADJUSTMENTS,
   MonochromeFilm,
   MonochromeToning,
+  Adjustments,
+  ColorGrading,
+  getAdjustmentToolOrder,
+  getHiddenAdjustmentTools,
+  areSectionPropsEqual,
+  withToolCollapsed,
 } from '../../utils/adjustments';
-import { Adjustments, ColorGrading, getAdjustmentToolOrder, getHiddenAdjustmentTools } from '../../utils/adjustments';
-import { AppSettings } from '../ui/AppProperties';
+import { AppSettings } from '../../types/settings';
 import Text from '../ui/Text';
+import SegmentedControl from '../ui/SegmentedControl';
 import AdjustmentSubSection from './AdjustmentSubSection';
 import { useSettingsStore } from '../../store/useSettingsStore';
 import { canvasToolState, useEditorStore } from '../../store/useEditorStore';
@@ -35,7 +41,6 @@ import {
 import { TextColors, TextWeights } from '../../types/typography';
 import { useUIStore } from '../../store/useUIStore';
 import { HSL_MIXER_BANDS, HslMixerBand, HslMixerProperty } from '../../utils/hslMixer';
-import { areSectionPropsEqual, withToolCollapsed } from '../../utils/adjustments';
 
 interface ColorProps {
   color: string;
@@ -262,6 +267,7 @@ const ColorGradingPanel = ({ adjustments, setAdjustments, onDragStateChange }: C
                   <ColorWheel
                     defaultValue={INITIAL_ADJUSTMENTS.colorGrading.midtones}
                     label={t('adjustments.color.grading.midtones')}
+                    liveKey="colorGrading.midtones"
                     onChange={(val: HueSatLum) => handleChange(ColorGrading.Midtones, val)}
                     value={colorGrading.midtones}
                     onDragStateChange={onDragStateChange}
@@ -274,6 +280,7 @@ const ColorGradingPanel = ({ adjustments, setAdjustments, onDragStateChange }: C
                   <ColorWheel
                     defaultValue={INITIAL_ADJUSTMENTS.colorGrading.shadows}
                     label={t('adjustments.color.grading.shadows')}
+                    liveKey="colorGrading.shadows"
                     onChange={(val: HueSatLum) => handleChange(ColorGrading.Shadows, val)}
                     value={colorGrading.shadows}
                     onDragStateChange={onDragStateChange}
@@ -284,6 +291,7 @@ const ColorGradingPanel = ({ adjustments, setAdjustments, onDragStateChange }: C
                   <ColorWheel
                     defaultValue={INITIAL_ADJUSTMENTS.colorGrading.highlights}
                     label={t('adjustments.color.grading.highlights')}
+                    liveKey="colorGrading.highlights"
                     onChange={(val: HueSatLum) => handleChange(ColorGrading.Highlights, val)}
                     value={colorGrading.highlights}
                     onDragStateChange={onDragStateChange}
@@ -305,6 +313,7 @@ const ColorGradingPanel = ({ adjustments, setAdjustments, onDragStateChange }: C
                 <ColorWheel
                   defaultValue={INITIAL_ADJUSTMENTS.colorGrading.global}
                   label={t('adjustments.color.grading.global')}
+                  liveKey="colorGrading.global"
                   onChange={(val: HueSatLum) => handleChange(ColorGrading.Global, val)}
                   value={colorGrading.global || INITIAL_ADJUSTMENTS.colorGrading.global}
                   onDragStateChange={onDragStateChange}
@@ -324,6 +333,7 @@ const ColorGradingPanel = ({ adjustments, setAdjustments, onDragStateChange }: C
           min={0}
           onChange={(e: any) => handleColorGradingSliderChange(ColorGrading.Blending, e.target.value)}
           step={1}
+          resetKey="colorGrading.blending"
           value={colorGrading.blending}
           onDragStateChange={onDragStateChange}
         />
@@ -334,6 +344,7 @@ const ColorGradingPanel = ({ adjustments, setAdjustments, onDragStateChange }: C
           min={-100}
           onChange={(e: any) => handleColorGradingSliderChange(ColorGrading.Balance, e.target.value)}
           step={1}
+          resetKey="colorGrading.balance"
           value={colorGrading.balance}
           onDragStateChange={onDragStateChange}
         />
@@ -396,6 +407,7 @@ const ColorCalibrationPanel = ({ adjustments, setAdjustments, onDragStateChange 
           max={100}
           step={1}
           defaultValue={0}
+          resetKey="colorCalibration.shadowsTint"
           value={colorCalibration.shadowsTint}
           onChange={(e: any) => handleShadowsChange(e.target.value)}
           onDragStateChange={onDragStateChange}
@@ -424,6 +436,7 @@ const ColorCalibrationPanel = ({ adjustments, setAdjustments, onDragStateChange 
           max={100}
           step={1}
           defaultValue={0}
+          resetKey={`colorCalibration.${activePrimary}Hue`}
           value={currentValues.hue}
           onChange={(e: any) => handlePrimaryChange('Hue', e.target.value)}
           onDragStateChange={onDragStateChange}
@@ -435,6 +448,7 @@ const ColorCalibrationPanel = ({ adjustments, setAdjustments, onDragStateChange 
           max={100}
           step={1}
           defaultValue={0}
+          resetKey={`colorCalibration.${activePrimary}Saturation`}
           value={currentValues.saturation}
           onChange={(e: any) => handlePrimaryChange('Saturation', e.target.value)}
           onDragStateChange={onDragStateChange}
@@ -519,22 +533,15 @@ const MonochromePanel = ({ adjustments, setAdjustments, onDragStateChange }: Col
       <Text color={TextColors.primary} weight={TextWeights.medium} className="mb-2">
         {t('adjustments.color.monochrome.film')}
       </Text>
-      <div className="grid grid-cols-2 gap-1.5">
-        {Object.values(MonochromeFilm).map((film) => (
-          <button
-            key={film}
-            onClick={() => handleChange('monochromeFilm', film)}
-            className={`px-2 py-1.5 rounded-md text-xs text-left truncate transition-colors ${
-              activeFilm === film
-                ? 'bg-accent text-button-text font-semibold'
-                : 'bg-bg-secondary text-text-secondary hover:text-text-primary hover:bg-bg-secondary/80'
-            }`}
-            data-tooltip={t(`adjustments.color.monochrome.filmDescriptions.${film}`)}
-          >
-            {t(`adjustments.color.monochrome.films.${film}`)}
-          </button>
-        ))}
-      </div>
+      <SegmentedControl
+        options={Object.values(MonochromeFilm).map((film) => ({
+          id: film,
+          label: t(`adjustments.color.monochrome.films.${film}`),
+          tooltip: t(`adjustments.color.monochrome.filmDescriptions.${film}`),
+        }))}
+        value={activeFilm}
+        onChange={(film) => handleChange('monochromeFilm', film)}
+      />
       <div className="mt-4">
         <Text color={TextColors.primary} weight={TextWeights.medium} className="mb-3">
           {t('adjustments.color.monochrome.filter')}
@@ -558,6 +565,7 @@ const MonochromePanel = ({ adjustments, setAdjustments, onDragStateChange }: Col
           min={0}
           step={1}
           defaultValue={0}
+          resetKey="monochromeFilterHue"
           value={filterHue}
           onChange={(e: SliderChangeEvent) => handleChange('monochromeFilterHue', Number(e.target.value))}
           onDragStateChange={onDragStateChange}
@@ -569,6 +577,7 @@ const MonochromePanel = ({ adjustments, setAdjustments, onDragStateChange }: Col
           min={0}
           step={1}
           defaultValue={0}
+          resetKey="monochromeFilterStrength"
           value={filterStrength}
           onChange={(e: SliderChangeEvent) => handleChange('monochromeFilterStrength', Number(e.target.value))}
           onDragStateChange={onDragStateChange}
@@ -607,6 +616,7 @@ const MonochromeMixPanel = ({
           min={-100}
           step={1}
           defaultValue={0}
+          resetKey={`monochromeMix.${name}`}
           value={values[name] ?? 0}
           onChange={(e: SliderChangeEvent) => onChange(name, e.target.value)}
           onDragStateChange={onDragStateChange}
@@ -662,6 +672,7 @@ const MonochromeToningPanel = ({ adjustments, setAdjustments, onDragStateChange 
           min={0}
           step={1}
           defaultValue={INITIAL_ADJUSTMENTS.monochromeToning[hueKey]}
+          resetKey={`monochromeToning.${hueKey}`}
           value={toning[hueKey]}
           onChange={(e: SliderChangeEvent) => handleToningChange(hueKey, e.target.value)}
           onDragStateChange={onDragStateChange}
@@ -673,6 +684,7 @@ const MonochromeToningPanel = ({ adjustments, setAdjustments, onDragStateChange 
           min={0}
           step={1}
           defaultValue={0}
+          resetKey={`monochromeToning.${saturationKey}`}
           value={toning[saturationKey]}
           onChange={(e: SliderChangeEvent) => handleToningChange(saturationKey, e.target.value)}
           onDragStateChange={onDragStateChange}
@@ -705,6 +717,7 @@ const MonochromeToningPanel = ({ adjustments, setAdjustments, onDragStateChange 
         min={-100}
         step={1}
         defaultValue={0}
+        resetKey="monochromeToning.balance"
         value={toning.balance}
         onChange={(e: SliderChangeEvent) => handleToningChange('balance', e.target.value)}
         onDragStateChange={onDragStateChange}
@@ -880,6 +893,7 @@ function ColorPanel({
       min={-100}
       onChange={(e: SliderChangeEvent) => handleHslChange(color, property, e.target.value)}
       step={1}
+      resetKey={`hsl.${color}.${property}`}
       value={hsl[color][property]}
       trackClassName={`${MIXER_TRACK_PREFIX[property]}-slider-${color}`}
       onDragStateChange={onDragStateChange}
@@ -974,6 +988,7 @@ function ColorPanel({
           ) : (
             <>
               <Slider
+                resetKey="vibrance"
                 label={t('adjustments.color.vibrance')}
                 max={100}
                 min={-100}
@@ -984,6 +999,7 @@ function ColorPanel({
                 onDragStateChange={onDragStateChange}
               />
               <Slider
+                resetKey="saturation"
                 label={t('adjustments.color.saturation')}
                 max={100}
                 min={-100}
@@ -1005,6 +1021,7 @@ function ColorPanel({
           title={isForMask ? t('adjustments.color.localHue') : t('adjustments.color.hue')}
         >
           <Slider
+            resetKey="hue"
             label={t('adjustments.color.hue')}
             max={180}
             min={-180}

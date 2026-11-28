@@ -10,15 +10,22 @@ use std::sync::Arc;
 use image::{DynamicImage, GenericImageView, ImageBuffer, Luma};
 use serde_json::{Value, json};
 
-use crate::app_state::AppState;
-use crate::as_shot::AsShot;
-use crate::gpu_processing::{RenderRequest, process_and_get_dynamic_image};
-use crate::image_processing::{
-    AutoAdjustMode, GpuContext, RenderOptions, apply_coarse_rotation, apply_flip, apply_rotation,
-    crop_rect, downscale_f32_image, get_all_adjustments_from_json, srgb_channel_to_linear,
-};
-use crate::render_source::{Frame, RenderSource, SourceTransform};
-use crate::white_balance::{self, MIRED_PER_RELATIVE_UNIT, TINT_PER_RELATIVE_UNIT};
+use crate::adjustments::auto_adjust::AutoAdjustMode;
+use crate::app::state::AppState;
+use crate::decode::as_shot::AsShot;
+use crate::decode::white_balance::{self, MIRED_PER_RELATIVE_UNIT, TINT_PER_RELATIVE_UNIT};
+use crate::render::color_space::{srgb_decode, working_luma};
+use crate::render::geometry::apply_coarse_rotation;
+use crate::render::geometry::apply_flip;
+use crate::render::geometry::apply_rotation;
+use crate::render::geometry::crop_rect;
+use crate::render::gpu::context::GpuContext;
+use crate::render::gpu::output::process_and_get_dynamic_image;
+use crate::render::gpu::processor::RenderRequest;
+use crate::render::image_processing::downscale_f32_image;
+use crate::render::options::RenderOptions;
+use crate::render::source::{Frame, RenderSource, SourceTransform};
+use crate::render::uniforms::get_all_adjustments_from_json;
 
 /// Long edge of the proxy that gets rendered: enough for stable statistics, small enough that
 /// the ~35 renders a solve needs take a fraction of a second.
@@ -131,7 +138,7 @@ struct ProxyRenderer<'a> {
     is_raw: bool,
     as_shot: AsShot,
     render: RenderOptions,
-    lut: Option<Arc<crate::lut_processing::Lut>>,
+    lut: Option<Arc<crate::adjustments::lut_processing::Lut>>,
     cache_key: u64,
     centre_weights: Vec<f32>,
     srgb_to_linear: [f32; 256],
@@ -267,6 +274,13 @@ fn centre_weights(width: u32, height: u32) -> Vec<f32> {
     weights
 }
 
+/// Adjustments for an image that has none, without the per-camera defaults (which need its path).
+fn bare_adjustments() -> Value {
+    let mut adjustments = json!({});
+    crate::render::adjustment_utils::mark_baseline_exposure(&mut adjustments);
+    adjustments
+}
+
 /// Estimates the colour cast of `proxy` (as rendered at the as-shot white balance) from its
 /// near-neutral pixels, and returns the relative temperature/tint sliders that would correct it
 /// along with the share of the frame that looked neutral.
@@ -280,11 +294,7 @@ fn estimate_white_balance(
         .pixels()
         .map(|p| {
             let c = p.0.map(|v| v.max(0.0));
-            if is_raw {
-                c
-            } else {
-                c.map(srgb_channel_to_linear)
-            }
+            if is_raw { c } else { c.map(srgb_decode) }
         })
         .filter(|c| c.iter().all(|v| v.is_finite()))
         .collect();
@@ -293,9 +303,10 @@ fn estimate_white_balance(
     }
 
     // Skip the darkest pixels (noisy) and anything near clipping (its colour is unreliable).
+    let [luma_r, luma_g, luma_b] = working_luma();
     let mut luminance: Vec<f32> = pixels
         .iter()
-        .map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
+        .map(|c| luma_r * c[0] + luma_g * c[1] + luma_b * c[2])
         .collect();
     let channel_max = pixels
         .iter()
@@ -405,7 +416,7 @@ pub fn compute_auto_adjustments(
     let mut working = if adjustments.is_object() {
         adjustments.clone()
     } else {
-        crate::image_processing::default_adjustments()
+        bare_adjustments()
     };
     let Some(map) = working.as_object_mut() else {
         return Err("Invalid adjustments".to_string());
@@ -414,7 +425,7 @@ pub fn compute_auto_adjustments(
         map.insert(key.to_string(), json!(0.0));
     }
     map.insert("whiteBalance".to_string(), Value::Null);
-    let mut active_tools = crate::image_processing::active_tools(&working);
+    let mut active_tools = crate::render::adjustment_utils::active_tools(&working);
     for tool in ["basic", "colorPresence", "whiteBalance"] {
         active_tools.insert(tool.to_string(), json!(true));
     }
@@ -422,7 +433,7 @@ pub fn compute_auto_adjustments(
 
     let lut = working["lutPath"]
         .as_str()
-        .and_then(|path| crate::lut_processing::get_or_load_lut(state, path).ok());
+        .and_then(|path| crate::adjustments::lut_processing::get_or_load_lut(state, path).ok());
     let renderer = ProxyRenderer {
         context,
         state,
@@ -433,7 +444,7 @@ pub fn compute_auto_adjustments(
         lut,
         cache_key,
         centre_weights: centre_weights(width, height),
-        srgb_to_linear: std::array::from_fn(|i| srgb_channel_to_linear(i as f32 / 255.0)),
+        srgb_to_linear: std::array::from_fn(|i| srgb_decode(i as f32 / 255.0)),
     };
 
     if let Some((temperature, tint, neutral_share)) =
@@ -576,9 +587,9 @@ pub fn compute_auto_adjustments(
 /// Merges auto-enhance results into `adjustments`, switching on the tools they use.
 pub fn merge_auto_adjustments(adjustments: &mut Value, auto: &Value) {
     if !adjustments.is_object() {
-        *adjustments = crate::image_processing::default_adjustments();
+        *adjustments = bare_adjustments();
     }
-    let mut active_tools = crate::image_processing::active_tools(adjustments);
+    let mut active_tools = crate::render::adjustment_utils::active_tools(adjustments);
     let (Some(target), Some(auto)) = (adjustments.as_object_mut(), auto.as_object()) else {
         return;
     };

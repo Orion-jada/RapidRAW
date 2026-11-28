@@ -1,9 +1,11 @@
-use crate::app_settings::{AppSettings, load_settings};
-use crate::app_state::AppState;
-use crate::file_management::parse_virtual_path;
-use crate::formats::is_raw_file;
-use crate::image_loader::{load_base_image_from_bytes, raw_preprocessing_amounts};
-use crate::image_processing::{apply_cpu_default_raw_processing, remove_raw_artifacts_and_enhance};
+use crate::app::settings::{AppSettings, load_settings};
+use crate::app::state::AppState;
+use crate::decode::formats::is_raw_file;
+use crate::decode::image_loader::{load_base_image_from_bytes, raw_preprocessing_color_nr};
+use crate::library::sidecars::parse_virtual_path;
+use crate::render::image_processing::{
+    apply_cpu_default_raw_processing, apply_working_display_to_srgb, working_display_image_to_srgb8,
+};
 use base64::{Engine as _, engine::general_purpose};
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgb32FImage};
 use rayon::prelude::*;
@@ -37,7 +39,7 @@ pub async fn apply_denoising(
     let mut ai_session = None;
     let mut bayer_session = None;
     if method == "ai_bayer" && is_raw_file(&path_str) {
-        let session = crate::ai_processing::get_or_init_raw_bayer_denoise_model(
+        let session = crate::ai::models::get_or_init_raw_bayer_denoise_model(
             &app_handle,
             &state.ai_state,
             &state.ai_init_lock,
@@ -47,14 +49,14 @@ pub async fn apply_denoising(
         bayer_session = Some(session);
     } else if method == "ai" || method == "ai_bayer" {
         let session = if is_raw_file(&path_str) {
-            crate::ai_processing::get_or_init_raw_denoise_model(
+            crate::ai::models::get_or_init_raw_denoise_model(
                 &app_handle,
                 &state.ai_state,
                 &state.ai_init_lock,
             )
             .await
         } else {
-            crate::ai_processing::get_or_init_denoise_model(
+            crate::ai::models::get_or_init_denoise_model(
                 &app_handle,
                 &state.ai_state,
                 &state.ai_init_lock,
@@ -119,7 +121,7 @@ pub async fn batch_denoise_images(
     let mut bayer_session = None;
     let mut rgb_session = None;
     if method == "ai_bayer" && paths.iter().any(is_raw_path) {
-        let session = crate::ai_processing::get_or_init_raw_bayer_denoise_model(
+        let session = crate::ai::models::get_or_init_raw_bayer_denoise_model(
             &app_handle,
             &state.ai_state,
             &state.ai_init_lock,
@@ -130,7 +132,7 @@ pub async fn batch_denoise_images(
     }
     if method == "ai" || method == "ai_bayer" {
         if method == "ai" && paths.iter().any(is_raw_path) {
-            let session = crate::ai_processing::get_or_init_raw_denoise_model(
+            let session = crate::ai::models::get_or_init_raw_denoise_model(
                 &app_handle,
                 &state.ai_state,
                 &state.ai_init_lock,
@@ -140,7 +142,7 @@ pub async fn batch_denoise_images(
             raw_session = Some(session);
         }
         if !paths.iter().all(is_raw_path) {
-            let session = crate::ai_processing::get_or_init_denoise_model(
+            let session = crate::ai::models::get_or_init_denoise_model(
                 &app_handle,
                 &state.ai_state,
                 &state.ai_init_lock,
@@ -164,9 +166,9 @@ pub async fn batch_denoise_images(
                 }),
             );
 
-            let (source_path, _) = crate::file_management::parse_virtual_path(path_str);
+            let (source_path, _) = crate::library::sidecars::parse_virtual_path(path_str);
             let real_path = source_path.to_string_lossy().to_string();
-            let is_raw = crate::formats::is_raw_file(&real_path);
+            let is_raw = crate::decode::formats::is_raw_file(&real_path);
 
             match crate::denoising::denoise_image(
                 real_path.clone(),
@@ -236,9 +238,10 @@ fn save_denoised(path: &str, image: &DynamicImage) -> Result<PathBuf, String> {
         let output_path = parent_dir.join(format!("{}_Denoised.dng", stem));
         let metadata = fs::read(&source_path)
             .ok()
-            .and_then(|bytes| crate::exif_processing::read_raw_metadata(&bytes));
+            .and_then(|bytes| crate::metadata::exif_processing::read_raw_metadata(&bytes));
         let mut preview = image.resize(1024, 1024, image::imageops::FilterType::Triangle);
         apply_cpu_default_raw_processing(&mut preview);
+        apply_working_display_to_srgb(&mut preview, true);
         let pixels = match image.as_rgb32f() {
             Some(pixels) => std::borrow::Cow::Borrowed(pixels),
             None => std::borrow::Cow::Owned(image.to_rgb32f()),
@@ -247,20 +250,20 @@ fn save_denoised(path: &str, image: &DynamicImage) -> Result<PathBuf, String> {
             &output_path,
             &pixels,
             metadata.as_ref(),
-            crate::as_shot::as_shot(path),
+            crate::decode::as_shot::as_shot(path),
             &preview,
         )
         .map_err(|e| format!("Failed to save image: {}", e))?;
         output_path
     } else {
         let output_path = parent_dir.join(format!("{}_Denoised.png", stem));
-        DynamicImage::ImageRgb8(image.to_rgb8())
+        working_display_image_to_srgb8(image)
             .save(&output_path)
             .map_err(|e| format!("Failed to save image: {}", e))?;
         output_path
     };
 
-    let _ = crate::exif_processing::write_rrexif_sidecar(&source_str, &output_path);
+    let _ = crate::metadata::exif_processing::write_rrexif_sidecar(&source_str, &output_path);
 
     if source_sidecar_path.exists()
         && let Some(output_path_str) = output_path.to_str()
@@ -279,7 +282,7 @@ fn run_bm3d(
     intensity: f32,
     app_handle: &AppHandle,
 ) -> Result<DynamicImage, String> {
-    let denoised = crate::bm3d::denoise(rgb_img, intensity, &|progress| {
+    let denoised = crate::ai::bm3d::denoise(rgb_img, intensity, &|progress| {
         let _ = app_handle.emit(
             "denoise-progress",
             format!("Denoising… {:.0}%", progress * 100.0),
@@ -298,19 +301,21 @@ pub fn develop_with_bayer_denoise(
     on_progress: &dyn Fn(f32),
 ) -> Result<DynamicImage, String> {
     let mut denoise = |raw: &mut rawler::RawImage| {
-        crate::ai_processing::run_rawnind_bayer_denoise(raw, intensity, session, on_progress)
+        crate::ai::tiling::run_rawnind_bayer_denoise(raw, intensity, session, on_progress)
     };
     let developed = panic::catch_unwind(AssertUnwindSafe(|| {
-        crate::raw_processing::develop_raw_image_with(
+        crate::decode::raw_processing::develop_raw_image_with(
             file_bytes,
             settings.raw_highlight_compression.unwrap_or(2.5),
             settings.linear_raw_mode.clone(),
+            0.0,
+            settings.remove_hot_pixels.unwrap_or(true),
             &mut denoise,
         )
     }))
     .map_err(|_| "the RAW decoder panicked".to_string())?
     .map_err(|e| e.to_string())?;
-    Ok(DynamicImage::ImageRgb32F(developed.into_rgb32f()))
+    Ok(DynamicImage::ImageRgb32F(developed.0.into_rgb32f()))
 }
 
 fn denoise_image(
@@ -345,10 +350,10 @@ fn denoise_image(
         original_settings.use_apple_raw9 = Some(false);
     }
     if is_raw {
-        // Denoised RAWs are saved as linear DNGs, which get the raw pre-pass (chroma smoothing,
-        // sharpening) when they're opened, like any RAW. Denoise the image from before it.
+        // Denoised RAWs are saved as linear DNGs, which get the raw pre-pass (chroma smoothing)
+        // and capture sharpening when they're opened, like any RAW. Denoise the image from
+        // before them.
         original_settings.raw_preprocessing_color_nr = Some(0.0);
-        original_settings.raw_preprocessing_sharpening = Some(0.0);
     }
 
     let dynamic_img =
@@ -394,7 +399,7 @@ fn denoise_image(
             // RawNIND Bayer only handles Bayer sensors; others fall back to RawNIND.
             None if rawnind => {
                 let state = app_handle.state::<AppState>();
-                tauri::async_runtime::block_on(crate::ai_processing::get_or_init_raw_denoise_model(
+                tauri::async_runtime::block_on(crate::ai::models::get_or_init_raw_denoise_model(
                     &app_handle,
                     &state.ai_state,
                     &state.ai_init_lock,
@@ -405,7 +410,7 @@ fn denoise_image(
         };
         if rawnind {
             let _ = app_handle.emit("denoise-progress", "Denoising (AI RawNIND)...");
-            let denoised = crate::ai_processing::run_rawnind_denoise(
+            let denoised = crate::ai::tiling::run_rawnind_denoise(
                 &rgb_img_for_denoiser,
                 intensity,
                 &session_arc,
@@ -420,7 +425,7 @@ fn denoise_image(
             DynamicImage::ImageRgb32F(denoised)
         } else {
             // Strength mixes NIND's result with the original.
-            let mut denoised = crate::ai_processing::run_ai_denoise(
+            let mut denoised = crate::ai::tiling::run_ai_denoise(
                 &rgb_img_for_denoiser,
                 &session_arc,
                 &|progress| {
@@ -446,7 +451,7 @@ fn denoise_image(
             return Err("Apple RAW 9 denoising only works on RAW files.".to_string());
         }
         let _ = app_handle.emit("denoise-progress", "Developing with Apple RAW 9...");
-        crate::apple_raw::denoise_raw9(&file_bytes, &path_str, intensity)
+        crate::decode::apple_raw::denoise_raw9(&file_bytes, &path_str, intensity)
             .map_err(|e| e.to_string())?
     } else {
         run_bm3d(&rgb_img_for_denoiser, intensity, &app_handle)?
@@ -485,11 +490,12 @@ fn denoise_image(
         } else {
             image
         };
-        let image = if new_width != width {
+        let mut image = if new_width != width {
             image.resize(new_width, new_height, image::imageops::FilterType::Lanczos3)
         } else {
             image
         };
+        apply_working_display_to_srgb(&mut image, is_raw);
         let mut buf = Cursor::new(Vec::new());
         image
             .to_rgb8()
@@ -519,11 +525,8 @@ fn denoise_image(
 
 /// A developed RAW (linear, before the raw pre-pass) as it looks when first opened in the editor:
 /// with the raw pre-pass and the default look.
-fn as_first_opened(mut image: DynamicImage, settings: &AppSettings) -> DynamicImage {
-    let (color_nr, sharpening) = raw_preprocessing_amounts(settings);
-    if color_nr > 0.0 || sharpening > 0.0 {
-        remove_raw_artifacts_and_enhance(&mut image, color_nr, sharpening);
-    }
+fn as_first_opened(image: DynamicImage, settings: &AppSettings) -> DynamicImage {
+    let mut image = crate::decode::develop::enhance(image, raw_preprocessing_color_nr(settings));
     apply_cpu_default_raw_processing(&mut image);
     image
 }

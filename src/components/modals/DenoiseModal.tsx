@@ -9,8 +9,9 @@ import Text from '../ui/Text';
 import { TextColors, TextVariants, TextWeights } from '../../types/typography';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
-import { Invokes } from '../ui/AppProperties';
+import { Invokes } from '../../types/invokes';
 import { useSettingsStore } from '../../store/useSettingsStore';
+import { useModalGate } from '../../store/useUIStore';
 
 export type DenoiseMethod = 'ai' | 'ai_bayer' | 'bm3d' | 'raw9';
 
@@ -361,6 +362,7 @@ export default function DenoiseModal({
   targetPaths,
 }: DenoiseModalProps) {
   const { t } = useTranslation();
+  useModalGate(isOpen);
   const isAiFree = useSettingsStore((s) => s.appSettings?.aiProvider === 'ai-free');
   const [isMounted, setIsMounted] = useState(false);
   const [show, setShow] = useState(false);
